@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 import json
 import os
 from datetime import datetime, timezone
@@ -136,27 +135,34 @@ def clean_yf_frame(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
     return out.dropna(subset=["open", "high", "low", "close"])
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def download_market_data(symbols: tuple[str, ...], period: str = DOWNLOAD_PERIOD):
+def download_market_batch(tickers: tuple[str, ...], period: str = DOWNLOAD_PERIOD) -> pd.DataFrame:
+    """Cached Yahoo Finance batch. A cached batch is reused on repeat scans."""
+    return yf.download(
+        tickers=list(tickers), period=period, interval="1d",
+        auto_adjust=True, group_by="ticker", threads=True,
+        progress=False, timeout=20
+    )
+
+def download_market_data(symbols: tuple[str, ...], period: str = DOWNLOAD_PERIOD, on_batch=None):
+    """Download the universe in moderate parallel batches and report progress."""
     result, failures = {}, []
     tickers = [f"{s}.JK" for s in symbols]
-    # Batch to reduce Yahoo request pressure and isolate failed batches.
-    for start in range(0, len(tickers), 15):
-        batch = tickers[start:start+15]
+    batch_size = 30
+    batches = [tickers[i:i + batch_size] for i in range(0, len(tickers), batch_size)]
+    for batch_no, batch in enumerate(batches, start=1):
         try:
-            raw = yf.download(
-                tickers=batch, period=period, interval="1d",
-                auto_adjust=True, group_by="ticker", threads=False,
-                progress=False, timeout=25
-            )
+            raw = download_market_batch(tuple(batch), period)
             for ticker in batch:
                 frame = clean_yf_frame(raw, ticker)
+                symbol = ticker.replace(".JK", "")
                 if len(frame) >= 60:
-                    result[ticker.replace(".JK", "")] = frame
+                    result[symbol] = frame
                 else:
-                    failures.append(ticker.replace(".JK", ""))
+                    failures.append(symbol)
         except Exception:
             failures.extend([t.replace(".JK", "") for t in batch])
-        time.sleep(0.35)
+        if on_batch:
+            on_batch(batch_no, len(batches), len(result), len(set(failures)))
     return result, sorted(set(failures))
 
 def wilder_rma(series: pd.Series, period: int = 14) -> pd.Series:
@@ -607,10 +613,21 @@ with st.sidebar:
         ["Overview", "Market Overview", "Top Ranking", "Daily Trading", "Weekly Swing", "Dual Watchlist", "Stock Detail", "Methodology & Data"],
         index=0
     )
-    scan_now = st.button("🔄 SCAN NOW", type="primary", use_container_width=True, disabled=len(universe)==0)
-    st.caption("Data ditarik langsung dari Yahoo Finance. Cache 15 menit.")
+    scan_now_sidebar = st.button("🔄 SCAN NOW", type="primary", use_container_width=True,
+                                  disabled=len(universe) == 0, key="scan_now_sidebar")
+    st.caption("Di HP, tombol SCAN NOW juga tersedia di halaman utama. Data Yahoo Finance memakai cache 15 menit.")
     st.divider()
     st.caption("DRY RUN / READ ONLY · Tidak mengirim order.")
+
+# Keep the primary scan action in the main page so it remains visible on phones,
+# where Streamlit's sidebar is collapsed by default.
+scan_now_main = st.button("🔄 SCAN NOW", type="primary", use_container_width=True,
+                          disabled=len(universe) == 0, key="scan_now_main")
+if universe:
+    st.caption(f"Siap memindai {len(universe)} saham. Proses ditampilkan per batch agar tidak terlihat macet.")
+else:
+    st.error("Universe saham belum ditemukan. Pastikan file top150_atv20_selected.csv ada di root repository GitHub.")
+scan_now = bool(scan_now_sidebar or scan_now_main)
 
 if "scan_results" not in st.session_state:
     st.session_state.scan_results = None
@@ -621,14 +638,20 @@ if "scan_results" not in st.session_state:
     st.session_state.ihsg_data = pd.DataFrame()
 
 if scan_now:
-    with st.spinner(f"Mengambil dan menganalisis {len(universe)} saham dari Yahoo Finance..."):
-        # Always keep at least 2 years for MA200 / MACD / RSI warm-up.
-        # 5-year display requests fetch 5 years; shorter views still use 2 years internally.
-        fetch_period = "5y" if period == "5y" else "2y"
-        data, failures = download_market_data(tuple(universe), fetch_period)
+    fetch_period = "5y" if period == "5y" else "2y"
+    progress_bar = st.progress(0, text="Menyiapkan pemindaian...")
+    with st.status(f"Memindai {len(universe)} saham dari Yahoo Finance...", expanded=True) as scan_status:
+        def update_download_progress(batch_no, total_batches, downloaded, failed):
+            pct = int(batch_no / max(total_batches, 1) * 70)
+            progress_bar.progress(pct, text=f"Unduh data: batch {batch_no}/{total_batches} · {downloaded} saham tersedia · {failed} gagal/kurang data")
+            scan_status.update(label=f"Mengunduh data pasar · batch {batch_no}/{total_batches}", state="running")
+
+        data, failures = download_market_data(tuple(universe), fetch_period, on_batch=update_download_progress)
+        progress_bar.progress(75, text=f"Unduhan selesai: {len(data)} saham memiliki data memadai. Mengambil konteks IHSG...")
         ihsg_data = download_ihsg_context("3mo")
         weekly_rows, daily_rows, frames = [], [], {}
-        for sym, frame in data.items():
+        total_symbols = max(len(data), 1)
+        for idx, (sym, frame) in enumerate(data.items(), start=1):
             try:
                 weekly = analyse_one(sym, frame)
                 daily = analyse_daily_one(sym, frame)
@@ -638,6 +661,9 @@ if scan_now:
                 daily_rows.append(daily)
             except Exception:
                 failures.append(sym)
+            if idx == total_symbols or idx % 10 == 0:
+                pct = 75 + int(idx / total_symbols * 25)
+                progress_bar.progress(min(pct, 100), text=f"Menghitung indikator dan sinyal: {idx}/{len(data)} saham")
         weekly_df = pd.DataFrame(weekly_rows)
         daily_df = pd.DataFrame(daily_rows)
         if not weekly_df.empty:
@@ -655,12 +681,14 @@ if scan_now:
         st.session_state.scan_failures = sorted(set(failures))
         st.session_state.scan_time = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
         st.session_state.ihsg_data = ihsg_data
+        progress_bar.progress(100, text="Pemindaian selesai.")
+        scan_status.update(label=f"Scan selesai · {len(weekly_df)} saham berhasil dianalisis", state="complete")
     st.success(f"Scan selesai: {len(st.session_state.scan_results)} saham berhasil dianalisis; {len(st.session_state.scan_failures)} gagal/kurang data.")
 
 results = st.session_state.scan_results
 daily_results = st.session_state.daily_results
 if results is None or daily_results is None:
-    st.info("Tekan **SCAN NOW** untuk mengambil data terbaru dan membangun dashboard. Universe dibaca otomatis dari top150_atv20_selected.csv.")
+    st.info("Tekan **SCAN NOW** pada halaman utama atau sidebar untuk mengambil data terbaru. Universe dibaca dari top150_atv20_selected.csv.")
     st.markdown("#### Cakupan analisis")
     cols = st.columns(4)
     for c, label, value in zip(cols,["Universe","Sumber","Refresh cache","Mode"],["Top 150","Yahoo Finance","15 menit","Read only"]):
